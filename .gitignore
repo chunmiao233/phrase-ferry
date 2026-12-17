@@ -1,0 +1,49 @@
+# Rust build output and tooling caches
+/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# Temporary transfer material and local working directories
+.phrase-ferry-*.part/
+/tmp/
+/work/
+/scratch/
+/inbox/
+/outbox/
+
+# Phrases and other local secret material
+*.phrase
+*.phrases
+/phrase.txt
+/phrases.txt
+/.phrase*
+
+# Packet captures and network traces
+*.pcap
+*.pcapng
+*.cap
+/capture/
+/captures/
+/packet-captures/
+
+# Local large files and generated release artifacts
+/large.bin
+/large-out/
+/large-file*
+/*.dd
+/*.img
+/*.iso
+/*.big
+/dist/
+/release-assets/
+/*.tar.gz
+/*.zip
+
+# Local logs and OS debris
+*.log
+.DS_Store
+Thumbs.db
+
+/target
+.driver/

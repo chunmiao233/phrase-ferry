@@ -1,0 +1,457 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare package version
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install locked Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy --no-self-update
+          rustup default 1.100.1
+          rustc --version | grep -F '1.100.1'
+
+      - name: Read Cargo package version and validate tag
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          test -f Cargo.lock
+          cargo metadata --locked --no-deps --format-version 1 > metadata.json
+          VERSION="$(python3 - <<'PY'
+import json
+with open("metadata.json", encoding="utf-8") as handle:
+    metadata = json.load(handle)
+packages = [p for p in metadata["packages"] if p["name"] == "phrase-ferry"]
+if len(packages) != 1:
+    raise SystemExit("expected exactly one phrase-ferry package")
+print(packages[0]["version"])
+PY
+)"
+          rm -f metadata.json
+          [[ -n "$VERSION" ]]
+          if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
+            [[ "$REF_NAME" == "v${VERSION}" ]] || {
+              echo "tag '$REF_NAME' does not equal 'v${VERSION}'" >&2
+              exit 1
+            }
+          fi
+          git diff --exit-code -- Cargo.lock
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and smoke test (${{ matrix.target }})
+    needs: prepare
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            rustflags: ""
+          - os: macos-14-arm64
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            rustflags: ""
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            rustflags: "-C target-feature=+crt-static"
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      ARCHIVE_EXT: ${{ matrix.archive }}
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install locked toolchain for native target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy --no-self-update
+          rustup default 1.100.1
+          rustup target add "$TARGET" --toolchain 1.100.1
+          rustc --version | grep -F '1.100.1'
+          HOST="$(rustc -vV | tr -d '\r' | awk '/^host: / {print $2}')"
+          [[ "$HOST" == "$TARGET" ]]
+          test -f Cargo.lock
+
+      - name: Run tests
+        shell: bash
+        run: cargo test --locked --target "$TARGET"
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --locked --release --target "$TARGET"
+
+      - name: Verify Cargo.lock remained unchanged
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+
+      - name: Create Unix archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/phrase-ferry-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage" dist
+          binary="target/$TARGET/release/phrase-ferry"
+          test -x "$binary"
+          cp "$binary" "$stage/phrase-ferry"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "$stage/"
+          chmod 0755 "$stage/phrase-ferry"
+          archive="phrase-ferry-${VERSION}-${TARGET}.tar.gz"
+          archive_path="$PWD/dist/$archive"
+          rm -f "$archive_path" "$archive_path.sha256"
+          tar -czf "$archive_path" -C "$stage" phrase-ferry README.md LICENSE THIRD_PARTY_NOTICES.md
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$archive" > "$archive.sha256"
+            else
+              shasum -a 256 "$archive" > "$archive.sha256"
+            fi
+          )
+
+      - name: Create Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $env:RUNNER_TEMP "phrase-ferry-stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          $binary = Join-Path "target/$env:TARGET/release" "phrase-ferry.exe"
+          if (-not (Test-Path $binary)) { throw "missing release binary: $binary" }
+          Copy-Item -Path $binary -Destination (Join-Path $stage "phrase-ferry.exe")
+          Copy-Item -Path @("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md") -Destination $stage
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $archiveName = "phrase-ferry-$env:VERSION-$env:TARGET.zip"
+          $archivePath = Join-Path "dist" $archiveName
+          if (Test-Path $archivePath) { Remove-Item -Force $archivePath }
+          $files = @(
+            (Join-Path $stage "phrase-ferry.exe"),
+            (Join-Path $stage "README.md"),
+            (Join-Path $stage "LICENSE"),
+            (Join-Path $stage "THIRD_PARTY_NOTICES.md")
+          )
+          Compress-Archive -Path $files -DestinationPath $archivePath -CompressionLevel Optimal
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText(
+            (Join-Path "dist" "$archiveName.sha256"),
+            "$hash  $archiveName`n",
+            [System.Text.Encoding]::ASCII
+          )
+
+      - name: Smoke-test extracted package without Rust or external network
+        shell: bash
+        env:
+          RUNNER_OS: ${{ runner.os }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+
+          archive="phrase-ferry-${VERSION}-${TARGET}.${ARCHIVE_EXT}"
+          archive_path="$PWD/dist/$archive"
+          test -f "$archive_path"
+          test -f "${archive_path}.sha256"
+
+          expected="$(tr -d '\r' < "${archive_path}.sha256" | awk '{print $1}')"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$archive_path" | awk '{print $1}')"
+          else
+            actual="$(shasum -a 256 "$archive_path" | awk '{print $1}')"
+          fi
+          [[ "${#expected}" -eq 64 && "$expected" != *[!0-9a-f]* ]]
+          [[ "$actual" == "$expected" ]]
+
+          smoke="$(mktemp -d)"
+          pids=()
+          cleanup() {
+            local p
+            for p in "${pids[@]:-}"; do
+              [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
+            done
+            cd / 2>/dev/null || true
+            rm -rf "$smoke" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          extract="$smoke/extract"
+          mkdir -p "$extract"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            archive_win="$(cygpath -w "$archive_path")"
+            extract_win="$(cygpath -w "$extract")"
+            powershell.exe -NoLogo -NoProfile -NonInteractive -Command \
+              "Expand-Archive -LiteralPath '$archive_win' -DestinationPath '$extract_win' -Force"
+            bin="$extract/phrase-ferry.exe"
+            test -f "$bin"
+          else
+            tar -xzf "$archive_path" -C "$extract"
+            bin="$extract/phrase-ferry"
+            test -x "$bin"
+          fi
+
+          for doc in README.md LICENSE THIRD_PARTY_NOTICES.md; do
+            test -f "$extract/$doc"
+          done
+          entry_count="$(ls -A "$extract" | wc -l | tr -d '[:space:]')"
+          [[ "$entry_count" == "4" ]]
+
+          cd "$smoke"
+          export PATH="/usr/bin:/bin"
+          export HTTP_PROXY="http://127.0.0.1:9" HTTPS_PROXY="http://127.0.0.1:9" ALL_PROXY="http://127.0.0.1:9"
+          export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY" all_proxy="$ALL_PROXY"
+          export NO_PROXY="127.0.0.1,localhost" no_proxy="$NO_PROXY"
+
+          if command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1; then
+            echo "Rust toolchain must not be reachable during package smoke test" >&2
+            exit 1
+          fi
+
+          "$bin" --version >"$smoke/version.out" 2>"$smoke/version.err"
+          grep -F "$VERSION" "$smoke/version.out" >/dev/null
+          "$bin" --help >"$smoke/help.out" 2>"$smoke/help.err"
+          grep -qi 'usage' "$smoke/help.out"
+
+          wait_for_file() {
+            local file="$1" pid="$2" i=0
+            while [[ ! -s "$file" ]]; do
+              if ! kill -0 "$pid" 2>/dev/null; then
+                return 1
+              fi
+              i=$((i + 1))
+              if (( i > 30 )); then
+                return 1
+              fi
+              sleep 1
+            done
+          }
+
+          mkdir -p "$smoke/direct-src" "$smoke/direct-out"
+          cp "$extract/README.md" "$smoke/direct-src/README.md"
+          source_file="$smoke/direct-src/README.md"
+
+          "$bin" send "$source_file" -y >"$smoke/direct.phrase" 2>"$smoke/direct.send.err" &
+          sender_pid=$!
+          pids+=("$sender_pid")
+          wait_for_file "$smoke/direct.phrase" "$sender_pid"
+          [[ "$(wc -l < "$smoke/direct.phrase" | tr -d '[:space:]')" == "1" ]]
+          IFS= read -r phrase < "$smoke/direct.phrase"
+          phrase="${phrase%$'\r'}"
+          [[ "$phrase" == d/* ]]
+
+          printf '%s\n' "$phrase" | "$bin" receive --phrase-stdin -y -o "$smoke/direct-out" >"$smoke/direct.recv.out" 2>"$smoke/direct.recv.err"
+          wait "$sender_pid"
+          [[ ! -s "$smoke/direct.recv.out" ]]
+          cmp "$source_file" "$smoke/direct-out/README.md"
+          unset phrase
+
+          mkdir -p "$smoke/bad-out"
+          "$bin" send "$source_file" -y >"$smoke/bad.phrase" 2>"$smoke/bad.send.err" &
+          sender_pid=$!
+          pids+=("$sender_pid")
+          wait_for_file "$smoke/bad.phrase" "$sender_pid"
+          IFS= read -r phrase < "$smoke/bad.phrase"
+          phrase="${phrase%$'\r'}"
+          [[ "$phrase" == d/* ]]
+          prefix="${phrase%/*}"
+          words="${phrase##*/}"
+          last="${words##*-}"
+          if [[ "$last" == "abandon" ]]; then
+            replacement="ability"
+          else
+            replacement="abandon"
+          fi
+          bad="${prefix}/${words%-*}-${replacement}"
+          [[ "$bad" != "$phrase" ]]
+
+          set +e
+          printf '%s\n' "$bad" | "$bin" receive --phrase-stdin -y -o "$smoke/bad-out" >"$smoke/bad.recv.out" 2>"$smoke/bad.recv.err"
+          receive_rc="${PIPESTATUS[1]}"
+          wait "$sender_pid"
+          sender_rc=$?
+          set -e
+          [[ "$receive_rc" -eq 5 ]]
+          [[ "$sender_rc" -eq 5 ]]
+          [[ "$(ls -A "$smoke/bad-out" | wc -l | tr -d '[:space:]')" == "0" ]]
+          unset phrase prefix words last replacement bad
+
+          "$bin" relay --listen 127.0.0.1:0 >"$smoke/relay.out" 2>"$smoke/relay.err" &
+          relay_pid=$!
+          pids+=("$relay_pid")
+          wait_for_file "$smoke/relay.out" "$relay_pid"
+          [[ "$(wc -l < "$smoke/relay.out" | tr -d '[:space:]')" == "1" ]]
+          IFS= read -r ready < "$smoke/relay.out"
+          ready="${ready%$'\r'}"
+          [[ "$ready" == "LISTEN 127.0.0.1:"* ]]
+          endpoint="${ready#LISTEN }"
+
+          mkdir -p "$smoke/relay-out"
+          "$bin" send "$source_file" --relay "$endpoint" -y >"$smoke/relay.phrase" 2>"$smoke/relay.send.err" &
+          sender_pid=$!
+          pids+=("$sender_pid")
+          wait_for_file "$smoke/relay.phrase" "$sender_pid"
+          [[ "$(wc -l < "$smoke/relay.phrase" | tr -d '[:space:]')" == "1" ]]
+          IFS= read -r phrase < "$smoke/relay.phrase"
+          phrase="${phrase%$'\r'}"
+          [[ "$phrase" == r/* ]]
+
+          printf '%s\n' "$phrase" | "$bin" receive --phrase-stdin -y -o "$smoke/relay-out" >"$smoke/relay.recv.out" 2>"$smoke/relay.recv.err"
+          wait "$sender_pid"
+          [[ ! -s "$smoke/relay.recv.out" ]]
+          cmp "$source_file" "$smoke/relay-out/README.md"
+          kill -0 "$relay_pid"
+          [[ "$(wc -l < "$smoke/relay.out" | tr -d '[:space:]')" == "1" ]]
+          unset phrase
+
+          kill "$relay_pid" 2>/dev/null || true
+          wait "$relay_pid" 2>/dev/null || true
+          echo "Package smoke test passed for $TARGET"
+
+      - name: Upload verified package
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.target }}
+          path: |
+            dist/phrase-ferry-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.${{ matrix.archive }}
+            dist/phrase-ferry-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.${{ matrix.archive }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - prepare
+      - build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: package-*
+          merge-multiple: true
+
+      - name: Verify downloads, create SHA256SUMS, and publish atomically
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          set +x
+          cd dist
+
+          names=(
+            "phrase-ferry-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "phrase-ferry-${VERSION}-aarch64-apple-darwin.tar.gz"
+            "phrase-ferry-${VERSION}-x86_64-pc-windows-msvc.zip"
+          )
+
+          for name in "${names[@]}"; do
+            test -f "$name"
+            test -f "$name.sha256"
+            sidecar="$(tr -d '\r' < "$name.sha256" | awk 'NR == 1 {print $1}')"
+            actual="$(sha256sum "$name" | awk '{print $1}')"
+            [[ "${#sidecar}" -eq 64 && "$sidecar" != *[!0-9a-f]* ]]
+            [[ "$actual" == "$sidecar" ]]
+          done
+
+          archive_count="$(find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | wc -l | tr -d '[:space:]')"
+          [[ "$archive_count" == "3" ]]
+
+          {
+            for name in "${names[@]}"; do
+              hash="$(sha256sum "$name" | awk '{print $1}')"
+              printf '%s  %s\n' "$hash" "$name"
+            done
+          } | LC_ALL=C sort -k2,2 > SHA256SUMS
+
+          [[ "$(wc -l < SHA256SUMS | tr -d '[:space:]')" == "3" ]]
+          awk 'NF != 2 || length($1) != 64 || $1 !~ /^[0-9a-f]+$/ { exit 1 }' SHA256SUMS
+          LC_ALL=C sort -c -k2,2 SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+          tamper_dir="$(mktemp -d)"
+          for name in "${names[@]}"; do
+            cp "$name" "$tamper_dir/$name"
+          done
+          cp SHA256SUMS "$tamper_dir/SHA256SUMS"
+          printf 'tamper' >> "$tamper_dir/${names[0]}"
+          if (cd "$tamper_dir" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+            rm -rf "$tamper_dir"
+            echo "tampered archive unexpectedly passed checksum verification" >&2
+            exit 1
+          fi
+          rm -rf "$tamper_dir"
+
+          [[ "$REF_NAME" == "$TAG" ]]
+
+          created=0
+          cleanup_draft() {
+            local rc=$?
+            if [[ "$created" -eq 1 ]]; then
+              gh release delete "$TAG" --yes >/dev/null 2>&1 || true
+            fi
+            exit "$rc"
+          }
+          trap cleanup_draft ERR
+
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes "phrase-ferry ${VERSION}"
+          created=1
+          gh release upload "$TAG" "${names[@]}" SHA256SUMS
+
+          actual_assets="$(gh release view "$TAG" --json assets --jq '.assets[].name' | LC_ALL=C sort)"
+          expected_assets="$(printf '%s\n' "${names[@]}" SHA256SUMS | LC_ALL=C sort)"
+          [[ "$actual_assets" == "$expected_assets" ]]
+
+          gh release edit "$TAG" --draft=false
+          created=0
+          trap - ERR

@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quality:
+    name: Linux formatting, clippy, and source line count
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install locked Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup component add --toolchain 1.100.1 rustfmt clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Check tracked Rust source line budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          lines="$(git ls-files -z -- '*.rs' | xargs -0 -r cat | wc -l | tr -d '[:space:]')"
+          echo "Tracked Rust source lines: $lines"
+          if (( lines < 4500 || lines > 7000 )); then
+            echo "::error::Tracked Rust source line count $lines is outside the required 4500-7000 range."
+            exit 1
+          fi
+
+  native:
+    name: ${{ matrix.os }} (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install locked Rust toolchain and target
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup component add --toolchain 1.100.1 rustfmt clippy
+          rustup target add --toolchain 1.100.1 ${{ matrix.target }}
+
+      - name: Run locked tests
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --locked --release --target ${{ matrix.target }}
