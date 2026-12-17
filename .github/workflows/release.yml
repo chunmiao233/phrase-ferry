@@ -70,7 +70,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
             rustflags: ""
-          - os: macos-14-arm64
+          - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
             rustflags: ""
@@ -231,7 +231,8 @@ jobs:
           export PATH="/usr/bin:/bin"
           export HTTP_PROXY="http://127.0.0.1:9" HTTPS_PROXY="http://127.0.0.1:9" ALL_PROXY="http://127.0.0.1:9"
           export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY" all_proxy="$ALL_PROXY"
-          export NO_PROXY="127.0.0.1,localhost" no_proxy="$NO_PROXY"
+          export NO_PROXY="127.0.0.1,localhost"
+          export no_proxy="$NO_PROXY"
 
           if command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1; then
             echo "Rust toolchain must not be reachable during package smoke test" >&2
