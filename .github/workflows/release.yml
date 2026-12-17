@@ -45,16 +45,7 @@ jobs:
           set -euo pipefail
           test -f Cargo.lock
           cargo metadata --locked --no-deps --format-version 1 > metadata.json
-          VERSION="$(python3 - <<'PY'
-import json
-with open("metadata.json", encoding="utf-8") as handle:
-    metadata = json.load(handle)
-packages = [p for p in metadata["packages"] if p["name"] == "phrase-ferry"]
-if len(packages) != 1:
-    raise SystemExit("expected exactly one phrase-ferry package")
-print(packages[0]["version"])
-PY
-)"
+          VERSION="$(python3 -c 'import json; m = json.load(open("metadata.json", encoding="utf-8")); ps = [p for p in m["packages"] if p["name"] == "phrase-ferry"]; assert len(ps) == 1, "expected exactly one phrase-ferry package"; print(ps[0]["version"])')"
           rm -f metadata.json
           [[ -n "$VERSION" ]]
           if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
