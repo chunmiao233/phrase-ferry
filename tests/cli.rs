@@ -137,7 +137,11 @@ fn source_errors_port_conflicts_and_quiet_behavior_are_reported() {
 
     let bad_name_dir = dir.path().join("bad-source");
     private_dir(&bad_name_dir);
-    fs::write(bad_name_dir.join("bad<name"), b"x").unwrap();
+    #[cfg(windows)]
+    let bad_name = "bad\u{202e}name";
+    #[cfg(not(windows))]
+    let bad_name = "bad<name";
+    fs::write(bad_name_dir.join(bad_name), b"x").unwrap();
     let dangerous = run(&["send", bad_name_dir.to_str().unwrap(), "-y"]);
     assert_eq!(dangerous.status.code(), Some(7));
     assert!(dangerous.stdout.is_empty() && output_text(&dangerous.stderr).contains("E_PATH"));
